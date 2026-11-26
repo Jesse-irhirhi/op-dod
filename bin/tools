@@ -1,0 +1,330 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""
+tools — a small command-line toolbox for Termux.
+
+Commands:
+  tools fill <source_dir> <dest_dir> [target_size] [buffer_size] [-y] [--dry-run]
+      Duplicate files from source_dir into dest_dir, repeatedly, until the
+      duplicates reach target_size (e.g. 500M, 2G). If target_size is
+      omitted, you'll be asked for it interactively.
+
+      Stops early, regardless of target_size, if real free space drops to
+      buffer_size (default: 200M) — a safety net so the device is never
+      actually run down to 0 bytes free.
+
+      Safe to interrupt (Ctrl+C) and re-run later with the same args —
+      it picks up where it left off instead of starting over.
+
+  tools clear <dest_dir>
+      Delete everything 'tools fill' put in dest_dir (asks to confirm first).
+
+Install:
+  mkdir -p ~/bin
+  cp tools.py ~/bin/tools
+  chmod +x ~/bin/tools
+  # make sure ~/bin is on PATH — add to ~/.bashrc (or ~/.zshrc):
+  #   export PATH="$HOME/bin:$PATH"
+  # then: source ~/.bashrc
+"""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import time
+
+SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KkMmGgTt]?)\s*$")
+UNIT_MULT = {"": 1024**2, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+PREFIX_RE = re.compile(r"^(\d+)_")
+
+
+def parse_size(raw):
+    """Parse strings like '500M', '2G', '1024' (MB default) into bytes."""
+    m = SIZE_RE.match(raw)
+    if not m:
+        raise ValueError(
+            f"Invalid size: '{raw}'. Use a number optionally followed by "
+            "K, M, G, or T (e.g. 500M, 2G, 1024)."
+        )
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+    return int(num * UNIT_MULT[unit])
+
+
+def human_mb(num_bytes):
+    return f"{num_bytes / 1024 / 1024:.1f}"
+
+
+def free_bytes(path):
+    return shutil.disk_usage(path).free
+
+
+def make_bar(pct, width=28):
+    filled = min(int(pct * width / 100), width)
+    return "#" * filled + "." * (width - filled)
+
+
+def list_source_files(src):
+    out = []
+    for name in sorted(os.listdir(src)):
+        p = os.path.join(src, name)
+        if os.path.isfile(p):
+            out.append(p)
+    return out
+
+
+def existing_duplicates(dest):
+    """Return (max_index, total_bytes) of files named '<n>_<name>' in dest,
+    so a fill run can resume instead of starting over or colliding names."""
+    max_index = 0
+    total = 0
+    for name in os.listdir(dest):
+        p = os.path.join(dest, name)
+        if not os.path.isfile(p):
+            continue
+        m = PREFIX_RE.match(name)
+        if not m:
+            continue
+        max_index = max(max_index, int(m.group(1)))
+        try:
+            total += os.path.getsize(p)
+        except OSError:
+            pass
+    return max_index, total
+
+
+def cmd_fill(args):
+    src = os.path.expanduser(args.source)
+    dest = os.path.expanduser(args.dest)
+
+    if not os.path.isdir(src):
+        print(f"Source folder does not exist: {src}")
+        sys.exit(1)
+
+    os.makedirs(dest, exist_ok=True)
+
+    if os.path.realpath(src) == os.path.realpath(dest):
+        print("Source and destination can't be the same folder.")
+        sys.exit(1)
+
+    test_path = os.path.join(dest, ".tools_write_test")
+    try:
+        with open(test_path, "wb"):
+            pass
+        os.remove(test_path)
+    except OSError:
+        print(f"Destination folder isn't writable: {dest}")
+        sys.exit(1)
+
+    target_raw = args.target
+    if not target_raw:
+        target_raw = input(
+            "How much storage should the duplicated files take up? (e.g. 500M, 2G): "
+        )
+
+    try:
+        target_bytes = parse_size(target_raw)
+        buffer_bytes = parse_size(args.buffer)
+    except ValueError as e:
+        print(e)
+        sys.exit(1)
+
+    if target_bytes <= 0:
+        print("Target size must be greater than 0.")
+        sys.exit(1)
+    if buffer_bytes < 0:
+        print("Buffer size can't be negative.")
+        sys.exit(1)
+
+    files = list_source_files(src)
+    if not files:
+        print(f"No files found directly inside {src} (doesn't recurse into subfolders).")
+        sys.exit(1)
+
+    sizes = []
+    src_total = 0
+    for f in files:
+        try:
+            sz = os.path.getsize(f)
+        except OSError:
+            sz = 0
+        sizes.append(sz)
+        src_total += sz
+
+    if src_total <= 0:
+        print("All source files are empty (0 bytes) — nothing worth duplicating.")
+        sys.exit(1)
+
+    count, total_bytes = existing_duplicates(dest)
+    remaining = max(target_bytes - total_bytes, 0)
+    passes_needed = -(-remaining // src_total)  # ceil division
+
+    print(f"Source:      {src}  ({len(files)} files, ~{human_mb(src_total)}MB per pass)")
+    print(f"Destination: {dest}")
+    if count > 0:
+        print(f"Resuming: found ~{human_mb(total_bytes)}MB already copied there.")
+    print(f"Target:      ~{human_mb(target_bytes)}MB total")
+    print(f"Safety floor: stop if real free space drops to {human_mb(buffer_bytes)}MB")
+    print(f"Estimated passes remaining: ~{passes_needed}")
+
+    if args.dry_run:
+        print("(dry run — nothing copied)")
+        return
+
+    if not args.yes:
+        try:
+            confirm = input("Proceed? [y/N]: ")
+        except EOFError:
+            confirm = "n"
+        if confirm.strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return
+
+    print("Press Ctrl+C at any time to stop — it's safe to re-run this later.")
+
+    start_time = time.time()
+    stop_reason = None
+    last_free = 0
+
+    def draw_progress():
+        elapsed = max(time.time() - start_time, 1)
+        rate = total_bytes / elapsed
+        remaining_b = max(target_bytes - total_bytes, 0)
+        eta = int(remaining_b / rate) if rate > 0 else -1
+        pct = min(int(total_bytes * 100 / target_bytes), 100) if target_bytes else 100
+        bar = make_bar(pct)
+        free_now = free_bytes(dest)
+        if eta >= 0:
+            line = (
+                f"\r[{bar}] {pct:3d}%  {human_mb(total_bytes)}MB/{human_mb(target_bytes)}MB  "
+                f"files:{count}  {human_mb(rate)}MB/s  eta:{eta}s  free:{human_mb(free_now)}MB   "
+            )
+        else:
+            line = (
+                f"\r[{bar}] {pct:3d}%  {human_mb(total_bytes)}MB/{human_mb(target_bytes)}MB  "
+                f"files:{count}  free:{human_mb(free_now)}MB   "
+            )
+        print(line, end="", flush=True)
+
+    try:
+        while True:
+            if total_bytes >= target_bytes:
+                stop_reason = "target"
+                break
+            last_free = free_bytes(dest)
+            if last_free <= buffer_bytes:
+                stop_reason = "buffer"
+                break
+
+            for f, sz in zip(files, sizes):
+                if total_bytes >= target_bytes:
+                    stop_reason = "target"
+                    break
+                last_free = free_bytes(dest)
+                if last_free <= buffer_bytes:
+                    stop_reason = "buffer"
+                    break
+
+                count += 1
+                base = os.path.basename(f)
+                dest_path = os.path.join(dest, f"{count}_{base}")
+                try:
+                    shutil.copyfile(f, dest_path)
+                except OSError:
+                    draw_progress()
+                    print()
+                    print("Copy failed (likely out of real space). Stopping.")
+                    print(f"Total copies made: {count}. Approx. {human_mb(total_bytes)}MB copied.")
+                    return
+
+                total_bytes += sz
+                draw_progress()
+
+            if stop_reason:
+                break
+    except KeyboardInterrupt:
+        print()
+        print(f"Interrupted. Copies so far: {count}. Approx. {human_mb(total_bytes)}MB copied.")
+        print("Re-run the same command later to continue.")
+        sys.exit(130)
+
+    draw_progress()
+    print()
+    if stop_reason == "target":
+        print(f"Reached target size (~{human_mb(total_bytes)}MB copied).")
+    elif stop_reason == "buffer":
+        print(
+            f"Hit the real-storage safety floor ({human_mb(last_free)}MB free "
+            f"<= {human_mb(buffer_bytes)}MB) before reaching the target."
+        )
+        print(f"Stopped short of the {target_raw} target to avoid filling the device completely.")
+    print(f"Done. Total copies made: {count}. Approx. {human_mb(total_bytes)}MB copied.")
+
+
+def cmd_clear(args):
+    dest = os.path.expanduser(args.dest)
+    if not os.path.isdir(dest):
+        print(f"Folder does not exist: {dest}")
+        sys.exit(1)
+
+    targets = [
+        f for f in os.listdir(dest)
+        if os.path.isfile(os.path.join(dest, f)) and f != ".tools_write_test"
+    ]
+    if not targets:
+        print(f"Nothing to clear in {dest}.")
+        return
+
+    try:
+        ans = input(f"Delete all {len(targets)} file(s) in {dest}? This cannot be undone. [y/N]: ")
+    except EOFError:
+        ans = "n"
+    if ans.strip().lower() not in ("y", "yes"):
+        print("Cancelled.")
+        return
+
+    deleted = 0
+    for f in targets:
+        try:
+            os.remove(os.path.join(dest, f))
+            deleted += 1
+        except OSError:
+            pass
+    print(f"Deleted {deleted} file(s) from {dest}.")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="tools", description="Small CLI toolbox for Termux.")
+    sub = parser.add_subparsers(dest="command")
+
+    p_fill = sub.add_parser("fill", help="Duplicate files until a target size is reached.")
+    p_fill.add_argument("source")
+    p_fill.add_argument("dest")
+    p_fill.add_argument("target", nargs="?", default=None)
+    p_fill.add_argument("buffer", nargs="?", default="200M")
+    p_fill.add_argument("-y", "--yes", action="store_true")
+    p_fill.add_argument("--dry-run", action="store_true", dest="dry_run")
+    p_fill.set_defaults(func=cmd_fill)
+
+    p_clear = sub.add_parser("clear", help="Delete everything 'tools fill' put in a folder.")
+    p_clear.add_argument("dest")
+    p_clear.set_defaults(func=cmd_clear)
+
+    p_help = sub.add_parser("help", help="Show this message.")
+    p_help.set_defaults(func=lambda args: parser.print_help())
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        return
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
